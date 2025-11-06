@@ -1,0 +1,304 @@
+/**
+ * Single-file real-time chat (Express + Socket.io) with JWT auth.
+ *
+ * Usage:
+ *   1. npm init -y
+ *   2. npm install express socket.io jsonwebtoken
+ *   3. node server.js
+ *   4. Open http://localhost:4000
+ *
+ * Demo credentials: any username, password: pass
+ */
+
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const jwt = require('jsonwebtoken');
+const path = require('path');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+
+// Simple config - replace in production with env vars
+const PORT = process.env.PORT || 4000;
+const JWT_SECRET = process.env.JWT_SECRET || 'replace_this_with_a_very_strong_secret';
+const TOKEN_EXP_SECONDS = 60 * 60 * 24; // 24 hours
+
+app.use(express.json());
+
+// Serve single-page client
+app.get('/', (req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(clientHtml);
+});
+
+// Simple login endpoint (demo)
+// Accepts { username, password } and returns { token }
+app.post('/api/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (!username || password !== 'pass') {
+    return res.status(401).json({ message: 'Invalid credentials. Use password: pass' });
+  }
+  const payload = { username };
+  const token = jwt.sign(payload, JWT_SECRET, { expiresIn: TOKEN_EXP_SECONDS });
+  return res.json({ token });
+});
+
+// In-memory map for tracking connected users (socketId -> username)
+const users = new Map();
+
+// Socket auth middleware using JWT passed in handshake auth
+io.use((socket, next) => {
+  const token = socket.handshake.auth && socket.handshake.auth.token;
+  if (!token) {
+    return next(new Error('Authentication error: token missing'));
+  }
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    socket.user = { username: payload.username };
+    return next();
+  } catch (err) {
+    return next(new Error('Authentication error: invalid token'));
+  }
+});
+
+io.on('connection', (socket) => {
+  const username = socket.user.username;
+  users.set(socket.id, username);
+
+  // Broadcast updated user list and a join system message
+  io.emit('user:list', Array.from(new Set(Array.from(users.values()))));
+  io.emit('system:message', { text: `${username} joined the chat`, ts: Date.now() });
+
+  // Handle incoming message and broadcast to everyone
+  socket.on('message:send', (data) => {
+    if (!data || typeof data.text !== 'string') return;
+    const message = {
+      id: Date.now() + ':' + Math.random().toString(36).slice(2, 8),
+      text: data.text,
+      username,
+      ts: Date.now()
+    };
+    io.emit('message:new', message);
+  });
+
+  // Typing indicator
+  socket.on('typing', (isTyping) => {
+    socket.broadcast.emit('user:typing', { username, isTyping: !!isTyping });
+  });
+
+  socket.on('disconnect', () => {
+    users.delete(socket.id);
+    io.emit('user:list', Array.from(new Set(Array.from(users.values()))));
+    io.emit('system:message', { text: `${username} left the chat`, ts: Date.now() });
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`Server running at http://localhost:${PORT}`);
+});
+
+/* -----------------------------
+   Client HTML (served by /)
+   ----------------------------- */
+const clientHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Single-file Socket.io Chat (JWT auth)</title>
+  <style>
+    body,html,#root{ height:100%; margin:0; font-family:Arial,Helvetica,sans-serif }
+    .center{ display:flex; align-items:center; justify-content:center; height:100vh }
+    .card{ padding:20px; border-radius:8px; box-shadow:0 6px 20px rgba(0,0,0,.08); width:360px; text-align:center }
+    .card input{ width:100%; padding:10px; margin:8px 0; box-sizing:border-box }
+    .chat-root{ display:flex; height:100vh }
+    .sidebar{ width:220px; padding:16px; border-right:1px solid #eee; box-sizing:border-box }
+    .main{ flex:1; display:flex; flex-direction:column }
+    .messages{ flex:1; padding:16px; overflow:auto; background:#fafafa }
+    .message{ margin-bottom:12px }
+    .message.own{ text-align:right }
+    .m-meta{ font-size:12px; color:#555 }
+    .m-text{ display:inline-block; padding:8px 10px; border-radius:8px; max-width:70%; background:#eef }
+    .m-text.own{ background:#d1ffd6 }
+    .system{ text-align:center; color:#888; font-style:italic; margin:8px 0 }
+    .composer{ display:flex; padding:10px; border-top:1px solid #eee }
+    .composer input{ flex:1; padding:8px }
+    .composer button{ padding:8px 12px; margin-left:8px }
+    .typing{ height:20px; padding-left:16px; color:#666 }
+    .small{ font-size:12px; color:#666 }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- socket.io client from CDN -->
+  <script src="/socket.io/socket.io.js"></script>
+
+  <script>
+    // Minimal single-file client app
+    (function(){
+      const root = document.getElementById('root');
+
+      function el(tag, props = {}, ...children) {
+        const e = document.createElement(tag);
+        for (const k in props) {
+          if (k.startsWith('on') && typeof props[k] === 'function') e.addEventListener(k.slice(2).toLowerCase(), props[k]);
+          else if (k === 'style') Object.assign(e.style, props[k]);
+          else e.setAttribute(k, props[k]);
+        }
+        children.flat().forEach(c => e.append(typeof c === 'string' ? document.createTextNode(c) : c));
+        return e;
+      }
+
+      function showLogin() {
+        root.innerHTML = '';
+        const usernameInput = el('input', { placeholder: 'Username', id: 'username' });
+        const passwordInput = el('input', { placeholder: 'Password', type: 'password', id: 'password' });
+        const loginBtn = el('button', { onClick: onLogin }, 'Login');
+        const info = el('div', { class: 'small' }, 'Demo: any username, password: pass');
+        const err = el('div', { id: 'err', style: { color: 'red', minHeight: '18px' } });
+
+        const card = el('div', { class: 'card' },
+          el('h2', {}, '🔐 Login'),
+          usernameInput,
+          passwordInput,
+          loginBtn,
+          err,
+          info
+        );
+        const container = el('div', { class: 'center' }, card);
+        root.appendChild(container);
+
+        function onLogin() {
+          const username = usernameInput.value.trim();
+          const password = passwordInput.value;
+          if (!username) { err.textContent = 'Enter username'; return; }
+          fetch('/api/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password })
+          }).then(async res => {
+            if (!res.ok) throw new Error('Login failed');
+            const data = await res.json();
+            localStorage.setItem('token', data.token);
+            localStorage.setItem('username', username);
+            showChat();
+          }).catch(e => {
+            err.textContent = 'Login failed — use password: pass';
+          });
+        }
+      }
+
+      function showChat() {
+        root.innerHTML = '';
+        const sidebar = el('aside', { class: 'sidebar' },
+          el('h3', {}, 'Users'),
+          el('ul', { id: 'userList' }),
+          el('button', { onClick: logout }, 'Logout')
+        );
+        const messagesEl = el('div', { class: 'messages', id: 'messages' });
+        const typingEl = el('div', { class: 'typing', id: 'typing' });
+        const input = el('input', { id: 'msgInput', placeholder: 'Type a message' });
+        const sendBtn = el('button', { onClick: sendMessage }, 'Send');
+        const composer = el('form', { class: 'composer', onSubmit: (ev)=>{ ev.preventDefault(); sendMessage(); } }, input, sendBtn);
+
+        const main = el('main', { class: 'main' }, messagesEl, typingEl, composer);
+        const layout = el('div', { class: 'chat-root' }, sidebar, main);
+        root.appendChild(layout);
+
+        const token = localStorage.getItem('token');
+        const username = localStorage.getItem('username') || 'Anonymous';
+        if (!token) { showLogin(); return; }
+
+        // connect with token in auth handshake
+        const socket = io({ auth: { token } });
+
+        socket.on('connect_error', (err) => {
+          console.error('connect_error', err);
+          if (err && err.message && err.message.includes('Authentication')) {
+            alert('Authentication failed (token invalid or expired). Please login again.');
+            localStorage.removeItem('token'); localStorage.removeItem('username');
+            showLogin();
+          }
+        });
+
+        socket.on('message:new', (m) => {
+          appendMessage(m);
+        });
+
+        socket.on('system:message', (m) => {
+          appendSystem(m);
+        });
+
+        socket.on('user:list', (list) => {
+          const ul = document.getElementById('userList');
+          ul.innerHTML = '';
+          (list || []).forEach(u => {
+            const li = document.createElement('li');
+            li.textContent = u + (u === username ? ' (you)' : '');
+            ul.appendChild(li);
+          });
+        });
+
+        socket.on('user:typing', ({ username: u, isTyping }) => {
+          const typingEl = document.getElementById('typing');
+          typingEl.textContent = isTyping && u !== username ? \`\${u} is typing...\` : '';
+        });
+
+        // UI helpers
+        function appendMessage(m) {
+          const messages = document.getElementById('messages');
+          const wrap = el('div', { class: 'message' + (m.username === username ? ' own' : '') },
+            el('div', { class: 'm-meta' }, m.username + ' • ' + new Date(m.ts).toLocaleTimeString()),
+            el('div', { class: 'm-text' + (m.username === username ? ' own' : '') }, m.text)
+          );
+          messages.appendChild(wrap);
+          messages.scrollTop = messages.scrollHeight;
+        }
+        function appendSystem(m) {
+          const messages = document.getElementById('messages');
+          const s = el('div', { class: 'system' }, m.text);
+          messages.appendChild(s);
+          messages.scrollTop = messages.scrollHeight;
+        }
+
+        // send message
+        function sendMessage() {
+          const input = document.getElementById('msgInput');
+          const txt = input.value.trim();
+          if (!txt) return;
+          socket.emit('message:send', { text: txt });
+          input.value = '';
+          socket.emit('typing', false);
+        }
+
+        // typing indicator
+        let typingTimer = null;
+        const inputEl = document.getElementById('msgInput');
+        inputEl.addEventListener('input', (e) => {
+          const val = e.target.value;
+          socket.emit('typing', val.length > 0);
+          if (typingTimer) clearTimeout(typingTimer);
+          typingTimer = setTimeout(()=> socket.emit('typing', false), 1000);
+        });
+
+        function logout() {
+          socket.disconnect();
+          localStorage.removeItem('token');
+          localStorage.removeItem('username');
+          showLogin();
+        }
+      }
+
+      // Start the app
+      if (localStorage.getItem('token')) {
+        showChat();
+      } else {
+        showLogin();
+      }
+    })();
+  </script>
+</body>
+</html>
+`;
